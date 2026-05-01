@@ -1,6 +1,7 @@
 use std::fmt;
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum ErrorCode {
     BadRequest,
     NotFound,

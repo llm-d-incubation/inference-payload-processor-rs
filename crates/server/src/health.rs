@@ -1,12 +1,11 @@
 use std::net::SocketAddr;
 
 use tonic::transport::Server;
-use tonic_health::pb::health_server::HealthServer;
 use tonic_health::server::health_reporter;
 use tracing::info;
 
 pub async fn serve_health(port: u16) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let (mut health_reporter, health_service) = health_reporter();
+    let (health_reporter, health_service) = health_reporter();
 
     // Set the overall server status to SERVING
     health_reporter

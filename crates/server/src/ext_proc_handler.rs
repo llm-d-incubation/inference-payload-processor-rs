@@ -252,7 +252,6 @@ fn build_mutations(msg: &InferenceMessage) -> (Option<HeaderMutation>, Option<Bo
                 })
                 .collect(),
             remove_headers: removed_headers,
-            ..Default::default()
         })
     };
 
@@ -291,45 +290,28 @@ fn run_request_plugins_and_respond(
     }
 
     if request.body_mutated() {
-        if let Ok(body_bytes) = serde_json::to_vec(&request.body) {
-            request.set_header("content-length", body_bytes.len().to_string());
-            let common = CommonResponse {
-                header_mutation: {
-                    let mutated = request.mutated_headers();
-                    let removed = request.removed_headers();
-                    if mutated.is_empty() && removed.is_empty() {
-                        None
-                    } else {
-                        Some(HeaderMutation {
-                            set_headers: mutated.iter().map(|(k, v)| HeaderValueOption {
-                                header: Some(HeaderValue {
-                                    key: k.clone(),
-                                    raw_value: v.as_bytes().to_vec(),
-                                    ..Default::default()
-                                }),
-                                ..Default::default()
-                            }).collect(),
-                            remove_headers: removed,
-                            ..Default::default()
-                        })
-                    }
-                },
-                body_mutation: Some(BodyMutation {
-                    mutation: Some(body_mutation::Mutation::Body(body_bytes)),
+        let body_bytes = serde_json::to_vec(&request.body)
+            .map_err(|e| Status::internal(format!("failed to serialize request body: {e}")))?;
+        request.set_header("content-length", body_bytes.len().to_string());
+        let (header_mutation, _) = build_mutations(&request.inner);
+        return Ok(ProcessingResponse {
+            response: Some(Response::RequestBody(BodyResponse {
+                response: Some(CommonResponse {
+                    header_mutation,
+                    body_mutation: Some(BodyMutation {
+                        mutation: Some(body_mutation::Mutation::Body(body_bytes)),
+                    }),
+                    ..Default::default()
                 }),
-                ..Default::default()
-            };
-            return Ok(ProcessingResponse {
-                response: Some(Response::RequestBody(BodyResponse { response: Some(common) })),
-                ..Default::default()
-            });
-        }
+            })),
+            ..Default::default()
+        });
     }
 
-    let (header_mutation, body_mutation) = build_mutations(&request.inner);
+    let (header_mutation, _) = build_mutations(&request.inner);
     Ok(ProcessingResponse {
         response: Some(Response::RequestBody(BodyResponse {
-            response: Some(CommonResponse { header_mutation, body_mutation, ..Default::default() }),
+            response: Some(CommonResponse { header_mutation, body_mutation: None, ..Default::default() }),
         })),
         ..Default::default()
     })
@@ -350,45 +332,28 @@ fn run_response_plugins_and_respond(
     }
 
     if response.body_mutated() {
-        if let Ok(body_bytes) = serde_json::to_vec(&response.body) {
-            response.set_header("content-length", body_bytes.len().to_string());
-            let common = CommonResponse {
-                header_mutation: {
-                    let mutated = response.mutated_headers();
-                    let removed = response.removed_headers();
-                    if mutated.is_empty() && removed.is_empty() {
-                        None
-                    } else {
-                        Some(HeaderMutation {
-                            set_headers: mutated.iter().map(|(k, v)| HeaderValueOption {
-                                header: Some(HeaderValue {
-                                    key: k.clone(),
-                                    raw_value: v.as_bytes().to_vec(),
-                                    ..Default::default()
-                                }),
-                                ..Default::default()
-                            }).collect(),
-                            remove_headers: removed,
-                            ..Default::default()
-                        })
-                    }
-                },
-                body_mutation: Some(BodyMutation {
-                    mutation: Some(body_mutation::Mutation::Body(body_bytes)),
+        let body_bytes = serde_json::to_vec(&response.body)
+            .map_err(|e| Status::internal(format!("failed to serialize response body: {e}")))?;
+        response.set_header("content-length", body_bytes.len().to_string());
+        let (header_mutation, _) = build_mutations(&response.inner);
+        return Ok(ProcessingResponse {
+            response: Some(Response::ResponseBody(BodyResponse {
+                response: Some(CommonResponse {
+                    header_mutation,
+                    body_mutation: Some(BodyMutation {
+                        mutation: Some(body_mutation::Mutation::Body(body_bytes)),
+                    }),
+                    ..Default::default()
                 }),
-                ..Default::default()
-            };
-            return Ok(ProcessingResponse {
-                response: Some(Response::ResponseBody(BodyResponse { response: Some(common) })),
-                ..Default::default()
-            });
-        }
+            })),
+            ..Default::default()
+        });
     }
 
-    let (header_mutation, body_mutation) = build_mutations(&response.inner);
+    let (header_mutation, _) = build_mutations(&response.inner);
     Ok(ProcessingResponse {
         response: Some(Response::ResponseBody(BodyResponse {
-            response: Some(CommonResponse { header_mutation, body_mutation, ..Default::default() }),
+            response: Some(CommonResponse { header_mutation, body_mutation: None, ..Default::default() }),
         })),
         ..Default::default()
     })

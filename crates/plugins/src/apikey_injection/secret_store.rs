@@ -3,6 +3,15 @@ use std::sync::Arc;
 
 use parking_lot::RwLock;
 
+/// Thread-safe credential store shared between the K8s reconciler (write path)
+/// and ext_proc request handlers (read path).
+///
+/// Concurrency model:
+/// - Uses `parking_lot::RwLock` for fast concurrent reads with exclusive writes
+/// - Reconciler calls `add_or_update` / `delete` (acquires write lock)
+/// - Request handlers call `get` (acquires read lock — non-blocking when no write)
+/// - All updates are atomic per-key (entire credential map replaced, not field-by-field)
+/// - No credential values are logged at any level
 #[derive(Clone)]
 pub struct SecretStore {
     inner: Arc<RwLock<HashMap<String, HashMap<String, String>>>>,

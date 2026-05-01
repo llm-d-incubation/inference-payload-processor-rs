@@ -851,7 +851,6 @@ mod tests {
         let msgs = result.body.unwrap();
         assert_eq!(msgs["messages"][0]["content"], "Hello World");
     }
-}
 
     #[test]
     fn tool_choice_none_omitted() {
@@ -862,6 +861,9 @@ mod tests {
             "tool_choice": "none"
         });
         let result = AnthropicTranslator.translate_request(&body).unwrap();
-        assert!(result.body.unwrap().get("tool_choice").is_none(),
-            "tool_choice 'none' should be omitted for Anthropic");
+        assert!(
+            result.body.unwrap().get("tool_choice").is_none(),
+            "tool_choice 'none' should be omitted for Anthropic"
+        );
     }
+}
