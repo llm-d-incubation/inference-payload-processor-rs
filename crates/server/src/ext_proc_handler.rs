@@ -275,7 +275,10 @@ fn build_header_mutation(msg: &InferenceMessage) -> Option<HeaderMutation> {
 fn plugin_error_to_status(e: &ipp_framework::error::PluginError) -> Status {
     match e.http_status_code() {
         400 => Status::invalid_argument(e.to_string()),
+        401 => Status::unauthenticated(e.to_string()),
         404 => Status::not_found(e.to_string()),
+        429 => Status::resource_exhausted(e.to_string()),
+        503 => Status::unavailable(e.to_string()),
         _ => Status::internal(e.to_string()),
     }
 }
