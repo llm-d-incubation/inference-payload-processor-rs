@@ -82,7 +82,7 @@ impl ExternalProcessor for ExtProcServer {
 
                         if headers.end_of_stream {
                             let start = Instant::now();
-                            let result = run_request_plugins_and_respond(
+                            let result = run_request_plugins(
                                 &req_plugins, &mut cycle_state, &mut inference_request, &metrics,
                             );
                             metrics.request_duration.with_label_values(&["request"])
@@ -91,7 +91,16 @@ impl ExternalProcessor for ExtProcServer {
                                 Ok(_) => metrics.request_total.with_label_values(&["success"]).inc(),
                                 Err(_) => metrics.request_total.with_label_values(&["error"]).inc(),
                             }
-                            result
+                            result.map(|hm| ProcessingResponse {
+                                response: Some(Response::RequestHeaders(HeadersResponse {
+                                    response: Some(CommonResponse {
+                                        header_mutation: hm,
+                                        body_mutation: None,
+                                        ..Default::default()
+                                    }),
+                                })),
+                                ..Default::default()
+                            })
                         } else {
                             Ok(ProcessingResponse {
                                 response: Some(Response::RequestHeaders(HeadersResponse::default())),
@@ -110,7 +119,6 @@ impl ExternalProcessor for ExtProcServer {
                         }
 
                         if body.end_of_stream {
-                            // Fix #3: Return error on invalid JSON instead of proceeding with null
                             match serde_json::from_slice::<serde_json::Value>(&request_body_buf) {
                                 Ok(parsed) => inference_request.inner.body = parsed,
                                 Err(e) => {
@@ -123,7 +131,7 @@ impl ExternalProcessor for ExtProcServer {
                                 }
                             }
                             let start = Instant::now();
-                            let result = run_request_plugins_and_respond(
+                            let result = run_request_plugins_body_respond(
                                 &req_plugins, &mut cycle_state, &mut inference_request, &metrics,
                             );
                             metrics.request_duration.with_label_values(&["request"])
@@ -142,12 +150,21 @@ impl ExternalProcessor for ExtProcServer {
 
                         if headers.end_of_stream {
                             let start = Instant::now();
-                            let result = run_response_plugins_and_respond(
+                            let result = run_response_plugins(
                                 &resp_plugins, &mut cycle_state, &mut inference_response, &metrics,
                             );
                             metrics.request_duration.with_label_values(&["response"])
                                 .observe(start.elapsed().as_secs_f64());
-                            result
+                            result.map(|hm| ProcessingResponse {
+                                response: Some(Response::ResponseHeaders(HeadersResponse {
+                                    response: Some(CommonResponse {
+                                        header_mutation: hm,
+                                        body_mutation: None,
+                                        ..Default::default()
+                                    }),
+                                })),
+                                ..Default::default()
+                            })
                         } else {
                             Ok(ProcessingResponse {
                                 response: Some(Response::ResponseHeaders(HeadersResponse::default())),
@@ -170,7 +187,7 @@ impl ExternalProcessor for ExtProcServer {
                                 Ok(parsed) => {
                                     inference_response.inner.body = parsed;
                                     let start = Instant::now();
-                                    let result = run_response_plugins_and_respond(
+                                    let result = run_response_plugins_body_respond(
                                         &resp_plugins, &mut cycle_state, &mut inference_response, &metrics,
                                     );
                                     metrics.request_duration.with_label_values(&["response"])
@@ -180,7 +197,6 @@ impl ExternalProcessor for ExtProcServer {
                                 Err(e) => {
                                     warn!(error = %e, size = response_body_buf.len(),
                                         "Failed to parse response body as JSON, passing through unmodified");
-                                    // Pass through without running response plugins
                                     Ok(ProcessingResponse {
                                         response: Some(Response::ResponseBody(BodyResponse {
                                             response: Some(CommonResponse::default()),
@@ -232,11 +248,11 @@ fn extract_headers(headers: &HttpHeaders, msg: &mut InferenceMessage) {
 }
 
 #[inline]
-fn build_mutations(msg: &InferenceMessage) -> (Option<HeaderMutation>, Option<BodyMutation>) {
+fn build_header_mutation(msg: &InferenceMessage) -> Option<HeaderMutation> {
     let mutated_headers = msg.mutated_headers();
     let removed_headers = msg.removed_headers();
 
-    let header_mutation = if mutated_headers.is_empty() && removed_headers.is_empty() {
+    if mutated_headers.is_empty() && removed_headers.is_empty() {
         None
     } else {
         Some(HeaderMutation {
@@ -253,20 +269,9 @@ fn build_mutations(msg: &InferenceMessage) -> (Option<HeaderMutation>, Option<Bo
                 .collect(),
             remove_headers: removed_headers,
         })
-    };
-
-    let body_mutation = if !msg.body_mutated() {
-        None
-    } else {
-        serde_json::to_vec(&msg.body).ok().map(|bytes| BodyMutation {
-            mutation: Some(body_mutation::Mutation::Body(bytes)),
-        })
-    };
-
-    (header_mutation, body_mutation)
+    }
 }
 
-// Fix #4: Map PluginError codes to proper gRPC status codes
 fn plugin_error_to_status(e: &ipp_framework::error::PluginError) -> Status {
     match e.http_status_code() {
         400 => Status::invalid_argument(e.to_string()),
@@ -275,11 +280,27 @@ fn plugin_error_to_status(e: &ipp_framework::error::PluginError) -> Status {
     }
 }
 
-fn run_request_plugins_and_respond(
+fn run_request_plugins(
     plugins: &[Box<dyn RequestProcessor>],
     cycle_state: &mut CycleState,
     request: &mut InferenceRequest,
-    metrics: &Metrics, // Fix #5: Pass metrics for plugin error counting
+    metrics: &Metrics,
+) -> Result<Option<HeaderMutation>, Status> {
+    for plugin in plugins {
+        if let Err(e) = plugin.process_request(cycle_state, request) {
+            error!(plugin = plugin.name(), error = %e, "Request plugin failed");
+            metrics.plugin_errors.with_label_values(&[plugin.name()]).inc();
+            return Err(plugin_error_to_status(&e));
+        }
+    }
+    Ok(build_header_mutation(&request.inner))
+}
+
+fn run_request_plugins_body_respond(
+    plugins: &[Box<dyn RequestProcessor>],
+    cycle_state: &mut CycleState,
+    request: &mut InferenceRequest,
+    metrics: &Metrics,
 ) -> Result<ProcessingResponse, Status> {
     for plugin in plugins {
         if let Err(e) = plugin.process_request(cycle_state, request) {
@@ -293,7 +314,7 @@ fn run_request_plugins_and_respond(
         let body_bytes = serde_json::to_vec(&request.body)
             .map_err(|e| Status::internal(format!("failed to serialize request body: {e}")))?;
         request.set_header("content-length", body_bytes.len().to_string());
-        let (header_mutation, _) = build_mutations(&request.inner);
+        let header_mutation = build_header_mutation(&request.inner);
         return Ok(ProcessingResponse {
             response: Some(Response::RequestBody(BodyResponse {
                 response: Some(CommonResponse {
@@ -308,7 +329,7 @@ fn run_request_plugins_and_respond(
         });
     }
 
-    let (header_mutation, _) = build_mutations(&request.inner);
+    let header_mutation = build_header_mutation(&request.inner);
     Ok(ProcessingResponse {
         response: Some(Response::RequestBody(BodyResponse {
             response: Some(CommonResponse { header_mutation, body_mutation: None, ..Default::default() }),
@@ -317,7 +338,23 @@ fn run_request_plugins_and_respond(
     })
 }
 
-fn run_response_plugins_and_respond(
+fn run_response_plugins(
+    plugins: &[Box<dyn ResponseProcessor>],
+    cycle_state: &mut CycleState,
+    response: &mut InferenceResponse,
+    metrics: &Metrics,
+) -> Result<Option<HeaderMutation>, Status> {
+    for plugin in plugins {
+        if let Err(e) = plugin.process_response(cycle_state, response) {
+            error!(plugin = plugin.name(), error = %e, "Response plugin failed");
+            metrics.plugin_errors.with_label_values(&[plugin.name()]).inc();
+            return Err(plugin_error_to_status(&e));
+        }
+    }
+    Ok(build_header_mutation(&response.inner))
+}
+
+fn run_response_plugins_body_respond(
     plugins: &[Box<dyn ResponseProcessor>],
     cycle_state: &mut CycleState,
     response: &mut InferenceResponse,
@@ -335,7 +372,7 @@ fn run_response_plugins_and_respond(
         let body_bytes = serde_json::to_vec(&response.body)
             .map_err(|e| Status::internal(format!("failed to serialize response body: {e}")))?;
         response.set_header("content-length", body_bytes.len().to_string());
-        let (header_mutation, _) = build_mutations(&response.inner);
+        let header_mutation = build_header_mutation(&response.inner);
         return Ok(ProcessingResponse {
             response: Some(Response::ResponseBody(BodyResponse {
                 response: Some(CommonResponse {
@@ -350,7 +387,7 @@ fn run_response_plugins_and_respond(
         });
     }
 
-    let (header_mutation, _) = build_mutations(&response.inner);
+    let header_mutation = build_header_mutation(&response.inner);
     Ok(ProcessingResponse {
         response: Some(Response::ResponseBody(BodyResponse {
             response: Some(CommonResponse { header_mutation, body_mutation: None, ..Default::default() }),
