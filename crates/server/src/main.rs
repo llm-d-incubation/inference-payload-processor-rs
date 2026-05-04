@@ -1,17 +1,14 @@
-pub mod ext_proc_handler;
-mod health;
-pub mod metrics;
-
 use std::net::SocketAddr;
 
 use anyhow::Result;
 use clap::Parser;
 use envoy_types::pb::envoy::service::ext_proc::v3::external_processor_server::ExternalProcessorServer;
 use ipp_framework::plugin::{RequestProcessor, ResponseProcessor};
+use ipp_server::{ext_proc_handler::ExtProcServer, health, metrics};
 use tonic::transport::Server;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
-use ext_proc_handler::ExtProcServer;
+type PluginChain = (Vec<Box<dyn RequestProcessor>>, Vec<Box<dyn ResponseProcessor>>);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -27,67 +24,18 @@ struct Cli {
 
     #[arg(long, default_value = "9090", help = "Prometheus metrics port")]
     metrics_port: u16,
-
-    #[arg(long, help = "Vertex OpenAI project")]
-    vertex_project: Option<String>,
-
-    #[arg(long, help = "Vertex OpenAI location")]
-    vertex_location: Option<String>,
-
-    #[arg(long, help = "Vertex OpenAI endpoint")]
-    vertex_endpoint: Option<String>,
 }
 
-async fn build_plugins(
-    cli: &Cli,
-) -> Result<(
-    Vec<Box<dyn RequestProcessor>>,
-    Vec<Box<dyn ResponseProcessor>>,
-)> {
-    use ipp_plugins::api_translation::{ApiTranslationPlugin, VertexOpenAiConfig};
-    use ipp_plugins::apikey_injection::secret_store::SecretStore;
-    use ipp_plugins::apikey_injection::ApiKeyInjectionPlugin;
+fn build_plugins() -> Result<PluginChain> {
     use ipp_plugins::body_field_to_header::BodyFieldToHeaderPlugin;
-
-    let secret_store = SecretStore::new();
 
     let body_to_header = BodyFieldToHeaderPlugin::new("model", "X-Gateway-Model-Name")?;
 
-    let vertex_config = match (
-        &cli.vertex_project,
-        &cli.vertex_location,
-        &cli.vertex_endpoint,
-    ) {
-        (Some(project), Some(location), Some(endpoint)) => Some(VertexOpenAiConfig {
-            project: project.clone(),
-            location: location.clone(),
-            endpoint: endpoint.clone(),
-        }),
-        _ => {
-            warn!("Vertex OpenAI config not provided");
-            None
-        }
-    };
-    let api_translation = ApiTranslationPlugin::new(vertex_config.clone())?;
-    let apikey_injection = ApiKeyInjectionPlugin::new(secret_store.clone());
-
     let request_plugins: Vec<Box<dyn RequestProcessor>> = vec![
         Box::new(body_to_header),
-        Box::new(api_translation),
-        Box::new(apikey_injection),
     ];
 
-    let api_translation_resp = ApiTranslationPlugin::new(vertex_config)?;
-    let response_plugins: Vec<Box<dyn ResponseProcessor>> = vec![Box::new(api_translation_resp)];
-
-    let kube_client = kube::Client::try_default().await.ok();
-    if let Some(client) = kube_client {
-        let ss = secret_store.clone();
-        tokio::spawn(async move {
-            ipp_plugins::apikey_injection::reconciler::run_secret_watcher(client, ss).await;
-        });
-        info!("Started Secret reconciler");
-    }
+    let response_plugins: Vec<Box<dyn ResponseProcessor>> = vec![];
 
     Ok((request_plugins, response_plugins))
 }
@@ -104,7 +52,7 @@ async fn main() -> Result<()> {
 
     info!("Starting IPP Rust ext_proc server");
 
-    let (request_plugins, response_plugins) = build_plugins(&cli).await?;
+    let (request_plugins, response_plugins) = build_plugins()?;
 
     let metrics_instance = metrics::Metrics::new()
         .map_err(|e| anyhow::anyhow!("Failed to initialize metrics: {}", e))?;
