@@ -6,7 +6,7 @@ use envoy_types::pb::envoy::service::ext_proc::v3::processing_response::Response
 use envoy_types::pb::envoy::service::ext_proc::v3::{
     body_mutation, external_processor_server::ExternalProcessor, processing_request, BodyMutation,
     BodyResponse, CommonResponse, HeaderMutation, HeadersResponse, HttpHeaders, ProcessingRequest,
-    ProcessingResponse,
+    ProcessingResponse, TrailersResponse,
 };
 use ipp_framework::cycle_state::CycleState;
 use ipp_framework::inference_message::{InferenceMessage, InferenceRequest, InferenceResponse};
@@ -155,6 +155,10 @@ impl ExternalProcessor for ExtProcServer {
                             );
                             metrics.request_duration.with_label_values(&["response"])
                                 .observe(start.elapsed().as_secs_f64());
+                            match &result {
+                                Ok(_) => metrics.request_total.with_label_values(&["success"]).inc(),
+                                Err(_) => metrics.request_total.with_label_values(&["error"]).inc(),
+                            }
                             result.map(|hm| ProcessingResponse {
                                 response: Some(Response::ResponseHeaders(HeadersResponse {
                                     response: Some(CommonResponse {
@@ -192,6 +196,10 @@ impl ExternalProcessor for ExtProcServer {
                                     );
                                     metrics.request_duration.with_label_values(&["response"])
                                         .observe(start.elapsed().as_secs_f64());
+                                    match &result {
+                                        Ok(_) => metrics.request_total.with_label_values(&["success"]).inc(),
+                                        Err(_) => metrics.request_total.with_label_values(&["error"]).inc(),
+                                    }
                                     result
                                 }
                                 Err(e) => {
@@ -208,6 +216,18 @@ impl ExternalProcessor for ExtProcServer {
                         } else {
                             continue;
                         }
+                    }
+                    Some(processing_request::Request::RequestTrailers(_)) => {
+                        Ok(ProcessingResponse {
+                            response: Some(Response::RequestTrailers(TrailersResponse::default())),
+                            ..Default::default()
+                        })
+                    }
+                    Some(processing_request::Request::ResponseTrailers(_)) => {
+                        Ok(ProcessingResponse {
+                            response: Some(Response::ResponseTrailers(TrailersResponse::default())),
+                            ..Default::default()
+                        })
                     }
                     _ => continue,
                 };
