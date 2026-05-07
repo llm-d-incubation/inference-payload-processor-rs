@@ -205,6 +205,7 @@ impl ExternalProcessor for ExtProcServer {
                                 Err(e) => {
                                     warn!(error = %e, size = response_body_buf.len(),
                                         "Failed to parse response body as JSON, passing through unmodified");
+                                    metrics.request_total.with_label_values(&["success"]).inc();
                                     Ok(ProcessingResponse {
                                         response: Some(Response::ResponseBody(BodyResponse {
                                             response: Some(CommonResponse::default()),

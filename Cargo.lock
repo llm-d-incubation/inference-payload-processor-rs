@@ -421,7 +421,6 @@ dependencies = [
 name = "ipp-framework"
 version = "0.1.0"
 dependencies = [
- "serde",
  "serde_json",
  "thiserror 2.0.18",
 ]
@@ -432,8 +431,6 @@ version = "0.1.0"
 dependencies = [
  "ipp-framework",
  "serde_json",
- "thiserror 2.0.18",
- "tracing",
 ]
 
 [[package]]
