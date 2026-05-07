@@ -68,6 +68,7 @@ wrk2 -t2 -c10 -d60s -R100 --latency \
 
 ## Test Coverage
 
-96 tests covering:
-- Framework: CycleState, InferenceMessage mutation tracking (17 tests)
-- Plugins: all 5 provider translators, field stripping, auth header generation, body-field-to-header (79 tests)
+33 tests covering:
+- Framework: CycleState, InferenceMessage mutation tracking, PluginError codes (24 tests)
+- Plugins: body-field-to-header (5 tests)
+- Server: metrics, health (4 tests)
