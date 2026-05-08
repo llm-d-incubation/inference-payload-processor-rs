@@ -1,3 +1,9 @@
+//! Envoy ext_proc gRPC stream handler.
+//!
+//! Processes bidirectional gRPC streams from Envoy, running the plugin chain
+//! on each request/response phase. Each gRPC stream corresponds to exactly
+//! one HTTP request (Envoy opens a new stream per request).
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -5,8 +11,8 @@ use envoy_types::pb::envoy::config::core::v3::{HeaderValue, HeaderValueOption};
 use envoy_types::pb::envoy::service::ext_proc::v3::processing_response::Response;
 use envoy_types::pb::envoy::service::ext_proc::v3::{
     body_mutation, external_processor_server::ExternalProcessor, processing_request, BodyMutation,
-    BodyResponse, CommonResponse, HeaderMutation, HeadersResponse, HttpHeaders, ProcessingRequest,
-    ProcessingResponse, TrailersResponse,
+    BodyResponse, CommonResponse, HeaderMutation, HeadersResponse, HttpBody, HttpHeaders,
+    ProcessingRequest, ProcessingResponse, TrailersResponse,
 };
 use ipp_framework::cycle_state::CycleState;
 use ipp_framework::inference_message::{InferenceMessage, InferenceRequest, InferenceResponse};
@@ -21,6 +27,7 @@ use crate::metrics::Metrics;
 const STREAM_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BODY_SIZE: usize = 10 * 1024 * 1024; // 10 MiB
 
+/// Envoy ext_proc gRPC server.
 pub struct ExtProcServer {
     request_plugins: Arc<Vec<Box<dyn RequestProcessor>>>,
     response_plugins: Arc<Vec<Box<dyn ResponseProcessor>>>,
@@ -76,146 +83,36 @@ impl ExternalProcessor for ExtProcServer {
                         break;
                     }
                 };
+
                 let response = match msg.request {
                     Some(processing_request::Request::RequestHeaders(ref headers)) => {
-                        extract_headers(headers, &mut inference_request.inner);
-
-                        if headers.end_of_stream {
-                            let start = Instant::now();
-                            let result = run_request_plugins(
-                                &req_plugins, &mut cycle_state, &mut inference_request, &metrics,
-                            );
-                            metrics.request_duration.with_label_values(&["request"])
-                                .observe(start.elapsed().as_secs_f64());
-                            match &result {
-                                Ok(_) => metrics.request_total.with_label_values(&["success"]).inc(),
-                                Err(_) => metrics.request_total.with_label_values(&["error"]).inc(),
-                            }
-                            result.map(|hm| ProcessingResponse {
-                                response: Some(Response::RequestHeaders(HeadersResponse {
-                                    response: Some(CommonResponse {
-                                        header_mutation: hm,
-                                        body_mutation: None,
-                                        ..Default::default()
-                                    }),
-                                })),
-                                ..Default::default()
-                            })
-                        } else {
-                            Ok(ProcessingResponse {
-                                response: Some(Response::RequestHeaders(HeadersResponse::default())),
-                                ..Default::default()
-                            })
-                        }
+                        handle_request_headers(
+                            headers, &mut inference_request, &req_plugins,
+                            &mut cycle_state, &metrics,
+                        )
                     }
                     Some(processing_request::Request::RequestBody(ref body)) => {
-                        request_body_buf.extend_from_slice(&body.body);
-                        if request_body_buf.len() > MAX_BODY_SIZE {
-                            error!(size = request_body_buf.len(), max = MAX_BODY_SIZE, "Request body exceeds maximum size");
-                            let _ = tx.send(Err(Status::resource_exhausted(
-                                format!("request body exceeds maximum size of {} bytes", MAX_BODY_SIZE)
-                            ))).await;
-                            break;
-                        }
-
-                        if body.end_of_stream {
-                            match serde_json::from_slice::<serde_json::Value>(&request_body_buf) {
-                                Ok(parsed) => inference_request.inner.body = parsed,
-                                Err(e) => {
-                                    error!(error = %e, size = request_body_buf.len(), "Failed to parse request body as JSON");
-                                    metrics.request_total.with_label_values(&["error"]).inc();
-                                    let _ = tx.send(Err(Status::invalid_argument(
-                                        format!("invalid JSON request body: {e}")
-                                    ))).await;
-                                    break;
-                                }
-                            }
-                            let start = Instant::now();
-                            let result = run_request_plugins_body_respond(
-                                &req_plugins, &mut cycle_state, &mut inference_request, &metrics,
-                            );
-                            metrics.request_duration.with_label_values(&["request"])
-                                .observe(start.elapsed().as_secs_f64());
-                            match &result {
-                                Ok(_) => metrics.request_total.with_label_values(&["success"]).inc(),
-                                Err(_) => metrics.request_total.with_label_values(&["error"]).inc(),
-                            }
-                            result
-                        } else {
-                            continue;
+                        match handle_request_body(
+                            body, &mut request_body_buf, &mut inference_request,
+                            &req_plugins, &mut cycle_state, &metrics, &tx,
+                        ).await {
+                            Some(result) => result,
+                            None => { if body.end_of_stream { break } else { continue } },
                         }
                     }
                     Some(processing_request::Request::ResponseHeaders(ref headers)) => {
-                        extract_headers(headers, &mut inference_response.inner);
-
-                        if headers.end_of_stream {
-                            let start = Instant::now();
-                            let result = run_response_plugins(
-                                &resp_plugins, &mut cycle_state, &mut inference_response, &metrics,
-                            );
-                            metrics.request_duration.with_label_values(&["response"])
-                                .observe(start.elapsed().as_secs_f64());
-                            match &result {
-                                Ok(_) => metrics.request_total.with_label_values(&["success"]).inc(),
-                                Err(_) => metrics.request_total.with_label_values(&["error"]).inc(),
-                            }
-                            result.map(|hm| ProcessingResponse {
-                                response: Some(Response::ResponseHeaders(HeadersResponse {
-                                    response: Some(CommonResponse {
-                                        header_mutation: hm,
-                                        body_mutation: None,
-                                        ..Default::default()
-                                    }),
-                                })),
-                                ..Default::default()
-                            })
-                        } else {
-                            Ok(ProcessingResponse {
-                                response: Some(Response::ResponseHeaders(HeadersResponse::default())),
-                                ..Default::default()
-                            })
-                        }
+                        handle_response_headers(
+                            headers, &mut inference_response, &resp_plugins,
+                            &mut cycle_state, &metrics,
+                        )
                     }
                     Some(processing_request::Request::ResponseBody(ref body)) => {
-                        response_body_buf.extend_from_slice(&body.body);
-                        if response_body_buf.len() > MAX_BODY_SIZE {
-                            error!(size = response_body_buf.len(), max = MAX_BODY_SIZE, "Response body exceeds maximum size");
-                            let _ = tx.send(Err(Status::resource_exhausted(
-                                format!("response body exceeds maximum size of {} bytes", MAX_BODY_SIZE)
-                            ))).await;
-                            break;
-                        }
-
-                        if body.end_of_stream {
-                            match serde_json::from_slice::<serde_json::Value>(&response_body_buf) {
-                                Ok(parsed) => {
-                                    inference_response.inner.body = parsed;
-                                    let start = Instant::now();
-                                    let result = run_response_plugins_body_respond(
-                                        &resp_plugins, &mut cycle_state, &mut inference_response, &metrics,
-                                    );
-                                    metrics.request_duration.with_label_values(&["response"])
-                                        .observe(start.elapsed().as_secs_f64());
-                                    match &result {
-                                        Ok(_) => metrics.request_total.with_label_values(&["success"]).inc(),
-                                        Err(_) => metrics.request_total.with_label_values(&["error"]).inc(),
-                                    }
-                                    result
-                                }
-                                Err(e) => {
-                                    warn!(error = %e, size = response_body_buf.len(),
-                                        "Failed to parse response body as JSON, passing through unmodified");
-                                    metrics.request_total.with_label_values(&["success"]).inc();
-                                    Ok(ProcessingResponse {
-                                        response: Some(Response::ResponseBody(BodyResponse {
-                                            response: Some(CommonResponse::default()),
-                                        })),
-                                        ..Default::default()
-                                    })
-                                }
-                            }
-                        } else {
-                            continue;
+                        match handle_response_body(
+                            body, &mut response_body_buf, &mut inference_response,
+                            &resp_plugins, &mut cycle_state, &metrics, &tx,
+                        ).await {
+                            Some(result) => result,
+                            None => { if body.end_of_stream { break } else { continue } },
                         }
                     }
                     Some(processing_request::Request::RequestTrailers(_)) => {
@@ -248,6 +145,187 @@ impl ExternalProcessor for ExtProcServer {
         });
 
         Ok(tonic::Response::new(ReceiverStream::new(rx)))
+    }
+}
+
+fn handle_request_headers(
+    headers: &HttpHeaders,
+    inference_request: &mut InferenceRequest,
+    plugins: &[Box<dyn RequestProcessor>],
+    cycle_state: &mut CycleState,
+    metrics: &Metrics,
+) -> Result<ProcessingResponse, Status> {
+    extract_headers(headers, &mut inference_request.inner);
+
+    if headers.end_of_stream {
+        let start = Instant::now();
+        let result = run_request_plugins(plugins, cycle_state, inference_request, metrics);
+        metrics.request_duration.with_label_values(&["request"])
+            .observe(start.elapsed().as_secs_f64());
+        match &result {
+            Ok(_) => metrics.request_total.with_label_values(&["success"]).inc(),
+            Err(_) => metrics.request_total.with_label_values(&["error"]).inc(),
+        }
+        if inference_request.body_mutated() {
+            warn!("Plugin mutated body during headers-only request — mutation will be dropped (HeadersResponse does not support body mutations)");
+        }
+        // HeadersResponse cannot carry body mutations per the ext_proc proto.
+        // Body mutations are only possible when Envoy sends a body phase.
+        result.map(|hm| ProcessingResponse {
+            response: Some(Response::RequestHeaders(HeadersResponse {
+                response: Some(CommonResponse {
+                    header_mutation: hm,
+                    body_mutation: None,
+                    ..Default::default()
+                }),
+            })),
+            ..Default::default()
+        })
+    } else {
+        Ok(ProcessingResponse {
+            response: Some(Response::RequestHeaders(HeadersResponse::default())),
+            ..Default::default()
+        })
+    }
+}
+
+/// Returns `Some(result)` when a response should be sent, `None` when the
+/// caller should `continue` (buffering) or `break` (error already sent).
+async fn handle_request_body(
+    body: &HttpBody,
+    buf: &mut Vec<u8>,
+    inference_request: &mut InferenceRequest,
+    plugins: &[Box<dyn RequestProcessor>],
+    cycle_state: &mut CycleState,
+    metrics: &Metrics,
+    tx: &mpsc::Sender<Result<ProcessingResponse, Status>>,
+) -> Option<Result<ProcessingResponse, Status>> {
+    buf.extend_from_slice(&body.body);
+    if buf.len() > MAX_BODY_SIZE {
+        error!(size = buf.len(), max = MAX_BODY_SIZE, "Request body exceeds maximum size");
+        let _ = tx.send(Err(Status::resource_exhausted(
+            format!("request body exceeds maximum size of {} bytes", MAX_BODY_SIZE)
+        ))).await;
+        return Some(Err(Status::resource_exhausted("body too large")));
+    }
+
+    if !body.end_of_stream {
+        return None;
+    }
+
+    match serde_json::from_slice::<serde_json::Value>(buf) {
+        Ok(parsed) => inference_request.inner.body = parsed,
+        Err(e) => {
+            error!(error = %e, size = buf.len(), "Failed to parse request body as JSON");
+            metrics.request_total.with_label_values(&["error"]).inc();
+            let _ = tx.send(Err(Status::invalid_argument(
+                format!("invalid JSON request body: {e}")
+            ))).await;
+            return Some(Err(Status::invalid_argument("invalid JSON")));
+        }
+    }
+
+    let start = Instant::now();
+    let result = run_request_plugins_body_respond(plugins, cycle_state, inference_request, metrics);
+    metrics.request_duration.with_label_values(&["request"])
+        .observe(start.elapsed().as_secs_f64());
+    match &result {
+        Ok(_) => metrics.request_total.with_label_values(&["success"]).inc(),
+        Err(_) => metrics.request_total.with_label_values(&["error"]).inc(),
+    }
+    Some(result)
+}
+
+fn handle_response_headers(
+    headers: &HttpHeaders,
+    inference_response: &mut InferenceResponse,
+    plugins: &[Box<dyn ResponseProcessor>],
+    cycle_state: &mut CycleState,
+    metrics: &Metrics,
+) -> Result<ProcessingResponse, Status> {
+    extract_headers(headers, &mut inference_response.inner);
+
+    if headers.end_of_stream {
+        let start = Instant::now();
+        let result = run_response_plugins(plugins, cycle_state, inference_response, metrics);
+        metrics.request_duration.with_label_values(&["response"])
+            .observe(start.elapsed().as_secs_f64());
+        match &result {
+            Ok(_) => metrics.request_total.with_label_values(&["success"]).inc(),
+            Err(_) => metrics.request_total.with_label_values(&["error"]).inc(),
+        }
+        if inference_response.body_mutated() {
+            warn!("Plugin mutated body during headers-only response — mutation will be dropped (HeadersResponse does not support body mutations)");
+        }
+        // HeadersResponse cannot carry body mutations per the ext_proc proto.
+        result.map(|hm| ProcessingResponse {
+            response: Some(Response::ResponseHeaders(HeadersResponse {
+                response: Some(CommonResponse {
+                    header_mutation: hm,
+                    body_mutation: None,
+                    ..Default::default()
+                }),
+            })),
+            ..Default::default()
+        })
+    } else {
+        Ok(ProcessingResponse {
+            response: Some(Response::ResponseHeaders(HeadersResponse::default())),
+            ..Default::default()
+        })
+    }
+}
+
+/// Returns `Some(result)` when a response should be sent, `None` when the
+/// caller should `continue` (buffering) or `break` (error already sent).
+async fn handle_response_body(
+    body: &HttpBody,
+    buf: &mut Vec<u8>,
+    inference_response: &mut InferenceResponse,
+    plugins: &[Box<dyn ResponseProcessor>],
+    cycle_state: &mut CycleState,
+    metrics: &Metrics,
+    tx: &mpsc::Sender<Result<ProcessingResponse, Status>>,
+) -> Option<Result<ProcessingResponse, Status>> {
+    buf.extend_from_slice(&body.body);
+    if buf.len() > MAX_BODY_SIZE {
+        error!(size = buf.len(), max = MAX_BODY_SIZE, "Response body exceeds maximum size");
+        let _ = tx.send(Err(Status::resource_exhausted(
+            format!("response body exceeds maximum size of {} bytes", MAX_BODY_SIZE)
+        ))).await;
+        return Some(Err(Status::resource_exhausted("body too large")));
+    }
+
+    if !body.end_of_stream {
+        return None;
+    }
+
+    match serde_json::from_slice::<serde_json::Value>(buf) {
+        Ok(parsed) => {
+            inference_response.inner.body = parsed;
+            let start = Instant::now();
+            let result = run_response_plugins_body_respond(
+                plugins, cycle_state, inference_response, metrics,
+            );
+            metrics.request_duration.with_label_values(&["response"])
+                .observe(start.elapsed().as_secs_f64());
+            match &result {
+                Ok(_) => metrics.request_total.with_label_values(&["success"]).inc(),
+                Err(_) => metrics.request_total.with_label_values(&["error"]).inc(),
+            }
+            Some(result)
+        }
+        Err(e) => {
+            warn!(error = %e, size = buf.len(),
+                "Failed to parse response body as JSON, passing through unmodified");
+            metrics.request_total.with_label_values(&["success"]).inc();
+            Some(Ok(ProcessingResponse {
+                response: Some(Response::ResponseBody(BodyResponse {
+                    response: Some(CommonResponse::default()),
+                })),
+                ..Default::default()
+            }))
+        }
     }
 }
 

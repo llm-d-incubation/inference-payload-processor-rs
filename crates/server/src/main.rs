@@ -5,6 +5,7 @@ use clap::Parser;
 use envoy_types::pb::envoy::service::ext_proc::v3::external_processor_server::ExternalProcessorServer;
 use ipp_framework::plugin::{RequestProcessor, ResponseProcessor};
 use ipp_server::{ext_proc_handler::ExtProcServer, health, metrics};
+use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
 use tracing::{error, info};
 
@@ -57,17 +58,21 @@ async fn main() -> Result<()> {
     let metrics_instance = metrics::Metrics::new()
         .map_err(|e| anyhow::anyhow!("Failed to initialize metrics: {}", e))?;
 
+    let cancel = CancellationToken::new();
+
     let health_port = cli.health_port;
+    let health_cancel = cancel.clone();
     let health_handle = tokio::spawn(async move {
-        if let Err(e) = health::serve_health(health_port).await {
+        if let Err(e) = health::serve_health(health_port, health_cancel).await {
             error!(error = %e, "Health server failed");
         }
     });
 
     let metrics_port = cli.metrics_port;
     let metrics_clone = metrics_instance.clone();
+    let metrics_cancel = cancel.clone();
     let metrics_handle = tokio::spawn(async move {
-        if let Err(e) = metrics::serve_metrics(metrics_port, metrics_clone).await {
+        if let Err(e) = metrics::serve_metrics(metrics_port, metrics_clone, metrics_cancel).await {
             error!(error = %e, "Metrics server failed");
         }
     });
@@ -82,18 +87,23 @@ async fn main() -> Result<()> {
         "Starting gRPC ext_proc server"
     );
 
-    let shutdown = async {
-        if let Err(e) = tokio::signal::ctrl_c().await {
-            error!(error = %e, "Failed to install signal handler");
-            return;
+    let shutdown = {
+        let cancel = cancel.clone();
+        async move {
+            if let Err(e) = tokio::signal::ctrl_c().await {
+                error!(error = %e, "Failed to install signal handler");
+                return;
+            }
+            info!("Received shutdown signal, draining connections...");
+            cancel.cancel();
         }
-        info!("Received shutdown signal, draining connections...");
     };
 
     tokio::select! {
         result = Server::builder()
             .add_service(ExternalProcessorServer::new(ext_proc))
             .serve_with_shutdown(addr, shutdown) => {
+            cancel.cancel();
             result?;
         }
         _ = health_handle => {

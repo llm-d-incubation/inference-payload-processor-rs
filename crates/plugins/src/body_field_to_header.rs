@@ -44,7 +44,7 @@ impl RequestProcessor for BodyFieldToHeaderPlugin {
 
         let field_str = match field_value.as_str() {
             Some(s) => s.to_string(),
-            None => field_value.to_string().trim_matches('"').to_string(),
+            None => field_value.to_string(),
         };
 
         if field_str.is_empty() {

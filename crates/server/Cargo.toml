@@ -27,6 +27,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 tokio-stream = "0.1"
+tokio-util = "0.7"
 prometheus = "0.13"
 
 [dev-dependencies]

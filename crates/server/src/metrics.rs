@@ -4,6 +4,7 @@ use prometheus::{
     Encoder, HistogramOpts, HistogramVec, IntCounterVec, Opts, Registry, TextEncoder,
 };
 use tokio::io::AsyncWriteExt;
+use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 #[derive(Clone)]
@@ -58,9 +59,11 @@ impl Metrics {
     }
 }
 
+/// Serves Prometheus metrics over HTTP on the given port.
 pub async fn serve_metrics(
     port: u16,
     metrics: Metrics,
+    cancel: CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let addr: SocketAddr = format!("0.0.0.0:{}", port).parse()?;
     info!(port = port, "Starting metrics server");
@@ -68,15 +71,25 @@ pub async fn serve_metrics(
     let listener = tokio::net::TcpListener::bind(addr).await?;
 
     loop {
-        let (mut stream, _) = listener.accept().await?;
-        let body = metrics.encode();
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        let _ = stream.write_all(response.as_bytes()).await;
+        tokio::select! {
+            result = listener.accept() => {
+                let (mut stream, _) = result?;
+                let body = metrics.encode();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+            _ = cancel.cancelled() => {
+                info!("Metrics server shutting down");
+                break;
+            }
+        }
     }
+
+    Ok(())
 }
 
 #[cfg(test)]

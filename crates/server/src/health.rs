@@ -1,13 +1,17 @@
 use std::net::SocketAddr;
 
+use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
 use tonic_health::server::health_reporter;
 use tracing::info;
 
-pub async fn serve_health(port: u16) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+/// Starts a gRPC health check server that reports SERVING status.
+pub async fn serve_health(
+    port: u16,
+    cancel: CancellationToken,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (health_reporter, health_service) = health_reporter();
 
-    // Set the overall server status to SERVING
     health_reporter
         .set_service_status("", tonic_health::ServingStatus::Serving)
         .await;
@@ -17,7 +21,7 @@ pub async fn serve_health(port: u16) -> Result<(), Box<dyn std::error::Error + S
 
     Server::builder()
         .add_service(health_service)
-        .serve(addr)
+        .serve_with_shutdown(addr, cancel.cancelled())
         .await?;
 
     Ok(())
@@ -29,6 +33,6 @@ mod tests {
 
     #[test]
     fn serve_health_function_exists_and_is_callable() {
-        let _ = serve_health as fn(u16) -> _;
+        let _ = serve_health as fn(u16, CancellationToken) -> _;
     }
 }
