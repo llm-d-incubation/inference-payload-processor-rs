@@ -1,0 +1,6 @@
+# Typos configuration
+# https://github.com/crate-ci/typos
+
+[default.extend-words]
+# wrk / wrk2 is the HTTP benchmarking tool referenced in BENCHMARK.md
+wrk = "wrk"
